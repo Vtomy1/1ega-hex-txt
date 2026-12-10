@@ -25,6 +25,7 @@ import {
   ImageAdjustments,
   Palette,
   PaletteColor,
+  PaletteCycleConfig,
   PresetSettings,
   ProcessedImageData,
   QuickFilterType,
@@ -34,6 +35,7 @@ import {
 import { ALL_PALETTES, EGA_STANDARD_COLORS, hexToRgb, HEX_DIGITS } from './data/palettes';
 import { processImageToHex4Bit, renderResizedImageToCanvas } from './utils/dither';
 import { formatHexData, downloadTextFile } from './utils/export';
+import { DEFAULT_PALETTE_CYCLE_CONFIG } from './utils/paletteCycle';
 
 const DEFAULT_SAMPLE_URL = '/src/assets/images/sample_pixel_hero_1792891947606.jpg';
 
@@ -96,6 +98,10 @@ export default function App() {
   const [isPresetModalOpen, setIsPresetModalOpen] = useState<boolean>(false);
   const [activePresetId, setActivePresetId] = useState<string | null>('factory-ega-classic');
   const [activePresetName, setActivePresetName] = useState<string | null>('DOS EGA Gamer');
+
+  // Copper-Bar Palette Cycling state
+  const [cycleConfig, setCycleConfig] = useState<PaletteCycleConfig>(DEFAULT_PALETTE_CYCLE_CONFIG);
+  const [cycleStartTime, setCycleStartTime] = useState<number>(0);
 
   // Load Image Element
   useEffect(() => {
@@ -259,6 +265,38 @@ export default function App() {
     });
   };
 
+  // Update palette cycling configuration while preserving smooth continuous phase
+  const handleCycleConfigChange = (nextConfig: PaletteCycleConfig) => {
+    const now = performance.now();
+    if (!cycleConfig.enabled && nextConfig.enabled) {
+      setCycleStartTime(now);
+    } else if (
+      cycleConfig.enabled &&
+      nextConfig.enabled &&
+      (cycleConfig.speed !== nextConfig.speed || cycleConfig.direction !== nextConfig.direction)
+    ) {
+      const currentPhase =
+        ((now - cycleStartTime) / 1000) * cycleConfig.speed * cycleConfig.direction;
+      const nextRate = nextConfig.speed * nextConfig.direction;
+      if (nextRate !== 0) {
+        setCycleStartTime(now - (currentPhase / nextRate) * 1000);
+      }
+    }
+    setCycleConfig(nextConfig);
+  };
+
+  // Capture current cycled 16-color palette into Custom User Palette
+  const handleBakeCycledColors = (bakedColors: PaletteColor[]) => {
+    const formatted = bakedColors.map((c, idx) => ({
+      ...c,
+      index: idx,
+      hexNibble: HEX_DIGITS[idx],
+    }));
+    setCustomColors(formatted);
+    setIsCustomPalette(true);
+    setCycleConfig((prev) => ({ ...prev, enabled: false }));
+  };
+
   // Apply a selected preset (User or Factory)
   const handleApplyPreset = (preset: UserPreset) => {
     // Dithering & Color Engine
@@ -402,6 +440,10 @@ export default function App() {
               totalPixels={width * height}
               isCustomPalette={isCustomPalette}
               onResetCustomPalette={handleResetCustomPalette}
+              cycleConfig={cycleConfig}
+              cycleStartTime={cycleStartTime}
+              onCycleConfigChange={handleCycleConfigChange}
+              onBakeCycledColors={handleBakeCycledColors}
             />
 
             {/* Split Grid: Left Controls (Dimensions & Dither) + Right Viewport */}
@@ -455,6 +497,8 @@ export default function App() {
                   }
                   width={width}
                   height={height}
+                  cycleConfig={cycleConfig}
+                  cycleStartTime={cycleStartTime}
                 />
 
                 <LuminanceMonitor

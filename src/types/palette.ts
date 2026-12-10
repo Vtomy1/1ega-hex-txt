@@ -154,3 +154,15 @@ export interface UserPreset {
   settings: PresetSettings;
 }
 
+export type PaletteCycleMode = 'copper-bars' | 'rotate' | 'copper-wave' | 'ping-pong';
+
+export interface PaletteCycleConfig {
+  enabled: boolean;
+  mode: PaletteCycleMode;
+  speed: number;         // steps/cycles per second (0.5 - 12)
+  direction: 1 | -1;     // 1 = forward (0->F), -1 = reverse (F->0)
+  lockSlotZero: boolean; // keep slot 0 (usually background) fixed
+  smooth: boolean;       // smooth color interpolation vs crisp stepped registers
+}
+
+

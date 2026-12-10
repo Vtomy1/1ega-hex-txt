@@ -4,7 +4,18 @@
  */
 
 import React, { useRef, useState, useEffect } from 'react';
-import { Palette, PixelHoverInfo, ProcessedImageData } from '../types/palette';
+import {
+  Palette,
+  PaletteColor,
+  PaletteCycleConfig,
+  PixelHoverInfo,
+  ProcessedImageData,
+} from '../types/palette';
+import {
+  DEFAULT_PALETTE_CYCLE_CONFIG,
+  computeCycledPalette,
+  computeScanlineCopperModulation,
+} from '../utils/paletteCycle';
 import {
   ZoomIn,
   ZoomOut,
@@ -12,10 +23,9 @@ import {
   Columns,
   SplitSquareVertical,
   Maximize,
-  Info,
   Layers,
   ArrowLeftRight,
-  Eye,
+  Flame,
 } from 'lucide-react';
 
 interface ViewportCanvasProps {
@@ -24,10 +34,23 @@ interface ViewportCanvasProps {
   palette: Palette;
   width: number;
   height: number;
+  cycleConfig?: PaletteCycleConfig;
+  cycleStartTime?: number;
 }
 
 type ViewMode = 'dithered' | 'split' | 'side-by-side' | 'hex-overlay';
 type ABState = 'original' | 'dithered';
+
+const IS_LITTLE_ENDIAN =
+  typeof Uint32Array !== 'undefined' &&
+  new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
+
+function packRgba32(r: number, g: number, b: number): number {
+  if (IS_LITTLE_ENDIAN) {
+    return (255 << 24) | (b << 16) | (g << 8) | r;
+  }
+  return (r << 24) | (g << 16) | (b << 8) | 255;
+}
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   originalCanvas,
@@ -35,6 +58,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   palette,
   width,
   height,
+  cycleConfig = DEFAULT_PALETTE_CYCLE_CONFIG,
+  cycleStartTime = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const ditherCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -50,17 +75,79 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [hoverPixel, setHoverPixel] = useState<PixelHoverInfo | null>(null);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
 
-  // Paint the dithered quantized ImageData onto ditherCanvasRef
+  // Paint the dithered quantized ImageData (and run 60fps copper/palette cycling when enabled)
   useEffect(() => {
     if (!processedData || !ditherCanvasRef.current) return;
     const canvas = ditherCanvasRef.current;
-    canvas.width = processedData.width;
-    canvas.height = processedData.height;
+    const pw = processedData.width;
+    const ph = processedData.height;
+    canvas.width = pw;
+    canvas.height = ph;
     const ctx = canvas.getContext('2d');
-    if (ctx) {
+    if (!ctx) return;
+
+    if (!cycleConfig.enabled) {
       ctx.putImageData(processedData.quantizedImageData, 0, 0);
+      return;
     }
-  }, [processedData]);
+
+    const frameImageData = new ImageData(pw, ph);
+    const buf32 = new Uint32Array(frameImageData.data.buffer);
+    const lut32 = new Uint32Array(16);
+    const { indexMatrix } = processedData;
+
+    let rafId = 0;
+
+    const renderCycleFrame = () => {
+      const elapsedSec = Math.max(0, (performance.now() - cycleStartTime) / 1000);
+      const phase = elapsedSec * cycleConfig.speed * cycleConfig.direction;
+      const cycled = computeCycledPalette(palette.colors, phase, cycleConfig);
+
+      if (cycleConfig.mode === 'copper-bars') {
+        for (let y = 0; y < ph; y++) {
+          const scanMod = computeScanlineCopperModulation(y, ph, phase, cycleConfig.smooth);
+          const [cr, cg, cb] = scanMod.rgb;
+          const mix = scanMod.mix;
+          const invMix = 1 - mix;
+
+          // Build per-scanline 16-entry LUT simulating Amiga Copper register swaps
+          for (let i = 0; i < 16; i++) {
+            const c = cycled[i] || cycled[0];
+            if (cycleConfig.lockSlotZero && i === 0) {
+              lut32[i] = packRgba32(c.rgb[0], c.rgb[1], c.rgb[2]);
+            } else {
+              const mr = Math.round(c.rgb[0] * invMix + cr * mix);
+              const mg = Math.round(c.rgb[1] * invMix + cg * mix);
+              const mb = Math.round(c.rgb[2] * invMix + cb * mix);
+              lut32[i] = packRgba32(mr, mg, mb);
+            }
+          }
+
+          const rowOffset = y * pw;
+          for (let x = 0; x < pw; x++) {
+            const pxPos = rowOffset + x;
+            buf32[pxPos] = lut32[indexMatrix[pxPos] & 15];
+          }
+        }
+      } else {
+        for (let i = 0; i < 16; i++) {
+          const c = cycled[i] || cycled[0];
+          lut32[i] = packRgba32(c.rgb[0], c.rgb[1], c.rgb[2]);
+        }
+
+        const total = pw * ph;
+        for (let i = 0; i < total; i++) {
+          buf32[i] = lut32[indexMatrix[i] & 15];
+        }
+      }
+
+      ctx.putImageData(frameImageData, 0, 0);
+      rafId = requestAnimationFrame(renderCycleFrame);
+    };
+
+    rafId = requestAnimationFrame(renderCycleFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [processedData, cycleConfig, cycleStartTime, palette.colors, viewMode]);
 
   // Copy originalCanvas onto originalCanvasRef for zero-latency, artifact-free A/B crossfade
   useEffect(() => {
@@ -75,7 +162,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   }, [originalCanvas, width, height]);
 
-  // Handle Hex Overlay rendering when viewMode is 'hex-overlay'
+  // Handle Hex Overlay rendering when viewMode is 'hex-overlay' (including animated cycling)
   useEffect(() => {
     if (!overlayCanvasRef.current || !processedData || viewMode !== 'hex-overlay') return;
     const canvas = overlayCanvasRef.current;
@@ -86,39 +173,59 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.font = `bold ${Math.floor(cellScale * 0.42)}px 'JetBrains Mono', monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
     const { hexMatrix, indexMatrix } = processedData;
 
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const idx = indexMatrix[y * width + x];
-        const hexChar = hexMatrix[y][x];
-        const color = palette.colors[idx] || palette.colors[0];
+    const drawHexGrid = (activePaletteColors: PaletteColor[]) => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.font = `bold ${Math.floor(cellScale * 0.42)}px 'JetBrains Mono', monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
 
-        // Fill pixel background
-        ctx.fillStyle = color.hexColor;
-        ctx.fillRect(x * cellScale, y * cellScale, cellScale, cellScale);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const idx = indexMatrix[y * width + x];
+          const hexChar = hexMatrix[y][x];
+          const color = activePaletteColors[idx] || activePaletteColors[0];
 
-        // Draw grid border
-        ctx.strokeStyle = 'rgba(0,0,0,0.2)';
-        ctx.strokeRect(x * cellScale, y * cellScale, cellScale, cellScale);
+          ctx.fillStyle = color.hexColor;
+          ctx.fillRect(x * cellScale, y * cellScale, cellScale, cellScale);
 
-        // Draw contrasting text
-        const [r, g, b] = color.rgb;
-        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        ctx.fillStyle = lum > 0.5 ? '#000000' : '#FFFFFF';
-        ctx.fillText(
-          hexChar,
-          x * cellScale + cellScale / 2,
-          y * cellScale + cellScale / 2
-        );
+          ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+          ctx.strokeRect(x * cellScale, y * cellScale, cellScale, cellScale);
+
+          const [r, g, b] = color.rgb;
+          const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          ctx.fillStyle = lum > 0.5 ? '#000000' : '#FFFFFF';
+          ctx.fillText(
+            hexChar,
+            x * cellScale + cellScale / 2,
+            y * cellScale + cellScale / 2
+          );
+        }
       }
+    };
+
+    if (!cycleConfig.enabled) {
+      drawHexGrid(palette.colors);
+      return;
     }
-  }, [processedData, viewMode, zoom, width, height, palette]);
+
+    let rafId = 0;
+    let lastDraw = 0;
+
+    const tick = (now: number) => {
+      if (now - lastDraw >= 80) {
+        lastDraw = now;
+        const elapsedSec = Math.max(0, (performance.now() - cycleStartTime) / 1000);
+        const phase = elapsedSec * cycleConfig.speed * cycleConfig.direction;
+        drawHexGrid(computeCycledPalette(palette.colors, phase, cycleConfig));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [processedData, viewMode, zoom, width, height, palette, cycleConfig, cycleStartTime]);
 
   // Keyboard shortcut listener for quick A/B toggle (Spacebar)
   useEffect(() => {
@@ -547,6 +654,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               >
                 {abState === 'original' ? 'A (Original Source)' : 'B (4-Bit Dithered)'}
               </span>
+              {cycleConfig.enabled && abState === 'dithered' && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 font-semibold">
+                  <Flame className="w-3 h-3 text-amber-400 animate-pulse" />
+                  <span>Cycling</span>
+                </span>
+              )}
               <button
                 onClick={toggleAB}
                 className="ml-1 p-1 text-neutral-400 hover:text-white rounded hover:bg-neutral-800 transition-colors cursor-pointer"
@@ -648,6 +761,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {cycleConfig.enabled && (
+            <span className="text-amber-400 font-semibold mr-2">
+              Copper Cycle ({cycleConfig.mode} @ {cycleConfig.speed.toFixed(1)}×)
+            </span>
+          )}
           <span>Palette: {palette.name} (4-bit 0-F)</span>
         </div>
       </div>

@@ -3,16 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
-import { Palette, PaletteColor } from '../types/palette';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Palette, PaletteColor, PaletteCycleConfig, PaletteCycleMode } from '../types/palette';
 import { ALL_PALETTES } from '../data/palettes';
 import {
   PaletteSortCriteria,
   SortDirection,
   sortPaletteColors,
-  getPerceivedBrightness,
   rgbToHsl,
 } from '../utils/color';
+import {
+  DEFAULT_PALETTE_CYCLE_CONFIG,
+  CYCLE_MODE_META,
+  computeCycledPalette,
+} from '../utils/paletteCycle';
 import {
   Edit3,
   RotateCcw,
@@ -23,6 +27,13 @@ import {
   Hash,
   ListOrdered,
   Sparkles,
+  Play,
+  Pause,
+  ArrowLeftRight,
+  Lock,
+  Unlock,
+  Flame,
+  Camera,
 } from 'lucide-react';
 
 interface PaletteViewerProps {
@@ -34,6 +45,10 @@ interface PaletteViewerProps {
   totalPixels?: number;
   isCustomPalette: boolean;
   onResetCustomPalette: () => void;
+  cycleConfig?: PaletteCycleConfig;
+  cycleStartTime?: number;
+  onCycleConfigChange?: (config: PaletteCycleConfig) => void;
+  onBakeCycledColors?: (colors: PaletteColor[]) => void;
 }
 
 export const PaletteViewer: React.FC<PaletteViewerProps> = ({
@@ -45,16 +60,53 @@ export const PaletteViewer: React.FC<PaletteViewerProps> = ({
   totalPixels = 1,
   isCustomPalette,
   onResetCustomPalette,
+  cycleConfig = DEFAULT_PALETTE_CYCLE_CONFIG,
+  cycleStartTime = 0,
+  onCycleConfigChange,
+  onBakeCycledColors,
 }) => {
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [sortBy, setSortBy] = useState<PaletteSortCriteria>('index');
   const [sortDir, setSortDir] = useState<SortDirection>('asc');
   const [appliedFeedback, setAppliedFeedback] = useState<string | null>(null);
+  const [cycledColors, setCycledColors] = useState<PaletteColor[] | null>(null);
+
+  // Sync animated 16-color palette swatches with the canvas animation loop
+  useEffect(() => {
+    if (!cycleConfig.enabled) {
+      setCycledColors(null);
+      return;
+    }
+
+    let rafId = 0;
+    let lastDraw = 0;
+
+    const tick = (now: number) => {
+      // Update swatch grid at ~30fps to keep React lightweight while canvas runs at full 60fps
+      if (now - lastDraw >= 32) {
+        lastDraw = now;
+        const elapsedSec = Math.max(0, (performance.now() - cycleStartTime) / 1000);
+        const phase = elapsedSec * cycleConfig.speed * cycleConfig.direction;
+        setCycledColors(computeCycledPalette(currentPalette.colors, phase, cycleConfig));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [cycleConfig, cycleStartTime, currentPalette.colors]);
+
+  const activeDisplayColors = useMemo(() => {
+    if (cycleConfig.enabled && cycledColors && cycledColors.length === currentPalette.colors.length) {
+      return cycledColors;
+    }
+    return currentPalette.colors;
+  }, [cycleConfig.enabled, cycledColors, currentPalette.colors]);
 
   // Compute sorted array of colors
   const sortedColors = useMemo(() => {
-    return sortPaletteColors(currentPalette.colors, sortBy, sortDir);
-  }, [currentPalette.colors, sortBy, sortDir]);
+    return sortPaletteColors(activeDisplayColors, sortBy, sortDir);
+  }, [activeDisplayColors, sortBy, sortDir]);
 
   // Handle organizing custom 0-F slots into the currently sorted order
   const handleApplySortToSlots = () => {
@@ -329,6 +381,188 @@ export const PaletteViewer: React.FC<PaletteViewerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Retro Copper-Bar Palette Cycling Toolbar */}
+      {onCycleConfigChange && (
+        <div className="flex flex-col gap-2 pt-2 pb-1 border-t border-neutral-800/60">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {/* Play / Stop Copper Cycle Button */}
+              <button
+                type="button"
+                onClick={() =>
+                  onCycleConfigChange({
+                    ...cycleConfig,
+                    enabled: !cycleConfig.enabled,
+                  })
+                }
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap ${
+                  cycleConfig.enabled
+                    ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 border-amber-400 text-white shadow-sm shadow-amber-900/40'
+                    : 'bg-[#181e30] hover:bg-[#222a42] border-neutral-700/80 text-amber-300 hover:text-amber-200'
+                }`}
+                title="Animate the 16-color palette to simulate classic retro copper-bar palette cycling"
+              >
+                {cycleConfig.enabled ? (
+                  <Pause className="w-3.5 h-3.5 fill-current" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                )}
+                <span>{cycleConfig.enabled ? 'Stop Copper Cycle' : 'Copper Cycle'}</span>
+                {cycleConfig.enabled && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-200 animate-ping ml-0.5" />
+                )}
+              </button>
+
+              {/* Cycle Mode Selector */}
+              <div className="flex items-center bg-[#181e30] p-0.5 rounded-lg border border-neutral-700/80">
+                {CYCLE_MODE_META.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() =>
+                      onCycleConfigChange({
+                        ...cycleConfig,
+                        mode: m.id as PaletteCycleMode,
+                        enabled: true,
+                      })
+                    }
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      cycleConfig.mode === m.id && cycleConfig.enabled
+                        ? 'bg-amber-600 text-white shadow-sm'
+                        : cycleConfig.mode === m.id
+                        ? 'bg-neutral-700/70 text-neutral-100'
+                        : 'text-neutral-400 hover:text-neutral-200'
+                    }`}
+                    title={m.description}
+                  >
+                    {m.id === 'copper-bars' && <Flame className="w-3 h-3 text-amber-300" />}
+                    <span>{m.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Right Cycling Modifiers */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {/* Speed slider */}
+              <div className="flex items-center gap-1.5 bg-[#181e30] px-2.5 py-1 rounded-lg border border-neutral-700/80">
+                <span className="text-[11px] text-neutral-400 whitespace-nowrap">Speed:</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={12}
+                  step={0.5}
+                  value={cycleConfig.speed}
+                  onChange={(e) =>
+                    onCycleConfigChange({
+                      ...cycleConfig,
+                      speed: parseFloat(e.target.value),
+                    })
+                  }
+                  className="w-16 sm:w-20 accent-amber-500 h-1.5 cursor-pointer"
+                  title={`Cycle speed: ${cycleConfig.speed.toFixed(1)} steps/sec`}
+                />
+                <span className="font-mono text-[11px] text-amber-300 w-9 tabular-nums text-right">
+                  {cycleConfig.speed.toFixed(1)}×
+                </span>
+              </div>
+
+              {/* Direction toggle */}
+              <button
+                type="button"
+                onClick={() =>
+                  onCycleConfigChange({
+                    ...cycleConfig,
+                    direction: cycleConfig.direction === 1 ? -1 : 1,
+                  })
+                }
+                className="flex items-center gap-1 px-2 py-1 bg-[#181e30] hover:bg-[#222a42] text-neutral-300 hover:text-white border border-neutral-700/80 rounded-lg text-[11px] font-mono transition-colors cursor-pointer whitespace-nowrap"
+                title="Toggle cycle direction (0→F vs F→0)"
+              >
+                <ArrowLeftRight className="w-3 h-3 text-amber-400" />
+                <span>{cycleConfig.direction === 1 ? '0→F' : 'F→0'}</span>
+              </button>
+
+              {/* Lock Slot 0 toggle */}
+              <button
+                type="button"
+                onClick={() =>
+                  onCycleConfigChange({
+                    ...cycleConfig,
+                    lockSlotZero: !cycleConfig.lockSlotZero,
+                  })
+                }
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer whitespace-nowrap ${
+                  cycleConfig.lockSlotZero
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                    : 'bg-[#181e30] border-neutral-700/80 text-neutral-400 hover:text-white'
+                }`}
+                title="Keep slot 0 (background color) locked while cycling slots 1–F"
+              >
+                {cycleConfig.lockSlotZero ? (
+                  <Lock className="w-3 h-3" />
+                ) : (
+                  <Unlock className="w-3 h-3" />
+                )}
+                <span>Lock 0</span>
+              </button>
+
+              {/* Smooth vs Stepped toggle */}
+              <button
+                type="button"
+                onClick={() =>
+                  onCycleConfigChange({
+                    ...cycleConfig,
+                    smooth: !cycleConfig.smooth,
+                  })
+                }
+                className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer whitespace-nowrap ${
+                  cycleConfig.smooth
+                    ? 'bg-indigo-600/25 border-indigo-500/60 text-indigo-300'
+                    : 'bg-[#181e30] border-neutral-700/80 text-neutral-300 hover:text-white'
+                }`}
+                title="Toggle smooth color interpolation vs crisp retro register steps"
+              >
+                {cycleConfig.smooth ? 'Smooth' : 'Stepped'}
+              </button>
+
+              {/* Freeze / Capture current cycled frame into Custom Palette */}
+              {cycleConfig.enabled && onBakeCycledColors && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBakeCycledColors(activeDisplayColors);
+                    setAppliedFeedback('Cycled palette captured to Custom slots 0–F');
+                    setTimeout(() => setAppliedFeedback(null), 2800);
+                  }}
+                  className="flex items-center gap-1 px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/50 rounded-lg text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+                  title="Capture the current animated colors into the Custom User Palette"
+                >
+                  <Camera className="w-3 h-3" />
+                  <span>Capture</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Live Copper-Bar Gradient Visualizer Strip when active */}
+          {cycleConfig.enabled && (
+            <div
+              className="h-2 w-full rounded-full overflow-hidden flex border border-amber-500/30 shadow-inner"
+              title="Live 16-register copper raster cycle bar"
+            >
+              {activeDisplayColors.map((col) => (
+                <div
+                  key={col.index}
+                  className="flex-1 h-full"
+                  style={{ backgroundColor: col.hexColor }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 16 Swatches 0 through F in a crisp 2-row grid of 8 */}
       <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
